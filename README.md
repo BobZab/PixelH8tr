@@ -23,8 +23,8 @@ A standalone pixel-art texture filter for glTF/GLB models and images. It does th
 Requires Python 3.10+ on Windows.
 
 ```bat
-git clone https://github.com/BobZab/PixilH8tr.git
-cd PixilH8tr
+git clone https://github.com/BobZab/PixelH8tr.git
+cd PixelH8tr
 PixelH8tr.bat                                 :: first run creates .venv and installs requirements
 .venv\Scripts\python tests\test_core.py      :: run the test suite
 build_exe.bat                                 :: build dist\PixelH8tr\PixelH8tr.exe locally
