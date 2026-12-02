@@ -179,6 +179,79 @@ class UVRaster:
             self.mask = m | grow
 
 
+# =========================================================================== plain images (no model)
+# A flat texture is treated as a wall facing the viewer (+Z, image "up" = +Y). Its own brightness acts as
+# a height field, so lighting, AO and edge effects follow the shapes painted in the picture.
+
+
+class ImageGeo:
+    is_image = True
+
+    def __init__(self, H, W):
+        self.radius = max(H, W) / 2.0
+        self.lo = np.array([0, 0, -1], np.float32)
+        self.hi = np.array([W, H, 1], np.float32)
+        self.center = np.array([W / 2.0, H / 2.0, 0], np.float32)
+
+
+class ImageRaster:
+    """UVRaster stand-in for a plain image: per-pixel position on the plane, normals from brightness."""
+    is_image = True
+
+    def __init__(self, img, wrap=False, relief=2.0):
+        from .texmaps import height_map, normal_from_height
+        H, W = img.shape[:2]
+        self.H, self.W = H, W
+        self.height = height_map(img, "Luminance", 0.0, 1.0, False, wrap)
+        n = normal_from_height(self.height, relief, "Sobel", False, False, wrap) * 2 - 1  # tangent space
+        self.nrm = np.ascontiguousarray(n.astype(np.float32))  # x right, y up, z towards viewer
+        ys, xs = np.mgrid[0:H, 0:W].astype(np.float32)
+        self.pos = np.stack([xs + 0.5, H - ys - 0.5, self.height * 4.0], -1).astype(np.float32)
+        self.mask = np.ones((H, W), bool)
+        self.core = self.mask
+        self.tid = np.zeros((H, W), np.int64)
+        self.texel_world = 1.0
+        self.wrap = wrap
+        self.img = img
+
+
+def image_edges(r: ImageRaster, max_width=24):
+    """Distance (px) to the nearest colour boundary, and which side of it each pixel is on
+    (+1 = brighter side, treated as a raised/convex edge; -1 = darker side, treated as a recess)."""
+    from .texmaps import gaussian_blur
+    rgb = r.img[..., :3]
+    lum = rgb @ np.array([0.2126, 0.7152, 0.0722], np.float32)
+    dx = np.abs(np.diff(rgb, axis=1)).max(-1) > 0.06
+    dy = np.abs(np.diff(rgb, axis=0)).max(-1) > 0.06
+    edge = np.zeros((r.H, r.W), bool)
+    edge[:, :-1] |= dx
+    edge[:, 1:] |= dx
+    edge[:-1, :] |= dy
+    edge[1:, :] |= dy
+    dist = np.where(edge, 0.0, 1e6).astype(np.float32)
+    cur = edge.copy()
+    for k in range(1, max_width + 1):  # grow outward one pixel per step (chessboard distance)
+        grow = cur.copy()
+        grow[1:] |= cur[:-1]
+        grow[:-1] |= cur[1:]
+        grow[:, 1:] |= cur[:, :-1]
+        grow[:, :-1] |= cur[:, 1:]
+        new = grow & ~cur
+        if not new.any():
+            break
+        dist[new] = k
+        cur = grow
+    local = gaussian_blur(lum, 2.0, r.wrap)
+    sign = np.where(lum >= local, 1.0, -1.0).astype(np.float32)
+    return dist, sign
+
+
+def image_ao(r: ImageRaster, distance):
+    from .texmaps import ao_from_height
+    radius = max(1.0, distance * 0.08 * max(r.H, r.W))
+    return ao_from_height(r.height, 1.5, radius, r.wrap).astype(np.float32)
+
+
 # =========================================================================== ray casting
 
 
@@ -313,6 +386,8 @@ def _hemisphere_dirs(n, k, rng):
 
 def ambient_occlusion(geo: Geometry, r: UVRaster, distance=0.25, samples=12, max_points=6000, seed=0):
     """Fraction of unoccluded hemisphere per texel (1 = open, 0 = fully occluded)."""
+    if getattr(geo, "is_image", False):
+        return image_ao(r, distance)
     ys, xs, stride = _sample_points(r, max_points)
     if len(ys) == 0:
         return np.ones((r.H, r.W), np.float32)
@@ -328,6 +403,8 @@ def ambient_occlusion(geo: Geometry, r: UVRaster, distance=0.25, samples=12, max
 
 def cast_shadow(geo: Geometry, r: UVRaster, light_vec_fn, softness=0.05, samples=4, max_points=12000, seed=1):
     """1 = lit, 0 = shadowed. light_vec_fn(points) -> (unit dirs to light, distances)."""
+    if getattr(geo, "is_image", False):  # a flat picture casts no shadows onto itself
+        return np.ones((r.H, r.W), np.float32)
     ys, xs, stride = _sample_points(r, max_points)
     if len(ys) == 0:
         return np.ones((r.H, r.W), np.float32)
@@ -350,6 +427,8 @@ def cast_shadow(geo: Geometry, r: UVRaster, light_vec_fn, softness=0.05, samples
 def edge_distance(geo: Geometry, r: UVRaster):
     """Distance in texels from every texel to the nearest sharp edge of its face, and that edge's
     convexity (+1 convex / outer edge, -1 concave / inner corner)."""
+    if getattr(geo, "is_image", False):
+        return image_edges(r)
     gid, edges = geo.groups()
     dist = np.full((r.H, r.W), 1e6, np.float32)
     sign = np.ones((r.H, r.W), np.float32)
@@ -475,11 +554,18 @@ def bake(img, geo: Geometry, r: UVRaster, s, cache: dict, px_scale=1.0):
         noise_scale_world = max(s.noise_scale * px_scale * r.texel_world, 1e-6)
         nkey = ("noise", r.H, r.W, round(noise_scale_world, 9), seed)
         if nkey not in cache:
-            P = r.pos[m] / noise_scale_world
-            a1 = np.full(m.shape, 0.5, np.float32)
-            a2 = np.full(m.shape, 0.5, np.float32)
-            a1[m] = fbm3(P, 4, seed)
-            a2[m] = fbm3(P * 0.37 + 5.1, 3, seed + 7)
+            # one noise value per final pixel is enough: evaluate on a px_scale-strided grid, then expand
+            k = max(1, int(round(px_scale)))
+            sub = m[::k, ::k]
+            P = r.pos[::k, ::k][sub] / noise_scale_world
+            a1 = np.full(sub.shape, 0.5, np.float32)
+            a2 = np.full(sub.shape, 0.5, np.float32)
+            a1[sub] = fbm3(P, 4, seed)
+            a2[sub] = fbm3(P * 0.37 + 5.1, 3, seed + 7)
+            if k > 1:
+                ys = np.minimum(np.arange(m.shape[0]) // k, sub.shape[0] - 1)
+                xs = np.minimum(np.arange(m.shape[1]) // k, sub.shape[1] - 1)
+                a1, a2 = a1[ys[:, None], xs[None, :]], a2[ys[:, None], xs[None, :]]
             cache[nkey] = (a1, a2)
         n1, n2 = cache[nkey]
 

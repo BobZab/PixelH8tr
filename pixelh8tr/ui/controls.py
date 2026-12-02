@@ -559,8 +559,9 @@ class ControlPanel(QWidget):
         self.color(f, "Dirt Color", "dirt_color")
         self.slider(f, "Dirt Near Ground", "dirt_height", 0, 1)
         self.spin(f, "Seed", "fx_seed", 0, 99999)
-        self.fx_note = QLabel("Needs a model with UVs.")
-        self.fx_note.setStyleSheet("color:#c96;")
+        self.fx_note = QLabel("Plain image: edges come from color boundaries, grime from darker areas.")
+        self.fx_note.setStyleSheet("color:#9ab;")
+        self.fx_note.setWordWrap(True)
         f.addRow(self.fx_note)
 
         # lighting bake
@@ -587,8 +588,9 @@ class ControlPanel(QWidget):
         self.slider(f, "Height Gradient", "height_gradient", -1, 1)
         self.slider(f, "Toon Bands", "light_bands", 0, 8, 1, True)
         self.slider(f, "Shadow Tint", "shadow_tint_amount", 0, 1)
-        self.bake_note = QLabel("Needs a model with UVs.")
-        self.bake_note.setStyleSheet("color:#c96;")
+        self.bake_note = QLabel("Plain image: lit as a flat surface, with bumps from its brightness (no cast shadows).")
+        self.bake_note.setStyleSheet("color:#9ab;")
+        self.bake_note.setWordWrap(True)
         f.addRow(self.bake_note)
 
         self.changed.connect(self._update_visibility)

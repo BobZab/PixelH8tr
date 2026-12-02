@@ -335,6 +335,30 @@ def test_blur():
     assert BL.levels(np.array([0.5]), 0.25, 0.75)[0] == 0.5
 
 
+def test_looks_apply_to_plain_images():
+    """Surface detail + lighting must also work on PNG/JPG textures (no model): they use the picture itself."""
+    from PIL import Image
+    from pixelh8tr.looks import apply_look
+    img = np.zeros((128, 128, 4), np.uint8)
+    img[...] = [20, 110, 30, 255]
+    img[40:90, 30:100] = [200, 160, 20, 255]          # a painted shape with colour edges
+    path = os.path.join(TMP, "flat.png")
+    Image.fromarray(img).save(path)
+    proj = Project(path)
+    assert proj.kind == "image" and not proj.meshes
+    s = PL.Settings()
+    apply_look(s, "Painted Wood / Felt")
+    s.quant_mode, s.dither_mode = "None", "None"       # isolate the surface + lighting effects
+    with_fx = proj.process(s).images[0].astype(int)
+    s.fx_enable = s.bake = False
+    without = proj.process(s).images[0].astype(int)
+    changed = (np.abs(with_fx - without).max(-1) > 8).mean()
+    assert changed > 0.5, changed                       # lighting/grunge visibly change the texture
+    # inside the flat green area there is now tonal variation (grunge) where there was one colour
+    g = with_fx[:30, :30, :3].reshape(-1, 3)
+    assert len(np.unique(g, axis=0)) > 3
+
+
 def _main():
     for k, v in list(globals().items()):
         if k.startswith("test_"):

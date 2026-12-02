@@ -90,7 +90,7 @@ class Project:
     def fx_for(self, src: Source, s: PL.Settings):
         """Callable that applies surface detail + lighting to a working-res image of this source."""
         if not self.meshes:
-            return None
+            return self._image_fx(src, s)
 
         def fx(img, px_scale):
             H, W = img.shape[:2]
@@ -99,6 +99,19 @@ class Project:
             if len(cache) > 24:
                 cache.clear()
             return SF.bake(img, self.geometry(), r, s, cache, px_scale)
+        return fx
+
+    def _image_fx(self, src, s):
+        """Plain images: surface detail + lighting driven by the picture itself (see surface.ImageRaster)."""
+        def fx(img, px_scale):
+            H, W = img.shape[:2]
+            key = (src.index, H, W, id(img))  # the working image object is cached, so id() is stable
+            cache = self.fx_cache.get("image")
+            if cache is None or cache[0] != key:
+                cache = (key, SF.ImageRaster(img, wrap=s.seamless), {})
+                self.fx_cache["image"] = cache
+            _, r, c = cache
+            return SF.bake(img, SF.ImageGeo(H, W), r, s, c, px_scale)
         return fx
 
     def color_sources(self, s: PL.Settings):

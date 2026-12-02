@@ -2,8 +2,8 @@
 # Keep filevers/prodvers and the strings in sync with pixelh8tr/__init__.py.
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 0, 0, 0),
-    prodvers=(1, 0, 0, 0),
+    filevers=(1, 0, 1, 0),
+    prodvers=(1, 0, 1, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -16,12 +16,12 @@ VSVersionInfo(
       StringTable('040904B0', [
         StringStruct('CompanyName', 'BobZab'),
         StringStruct('FileDescription', 'PixelH8tr - pixel-art texture filter for glTF models'),
-        StringStruct('FileVersion', '1.0.0'),
+        StringStruct('FileVersion', '1.0.1'),
         StringStruct('InternalName', 'PixelH8tr'),
         StringStruct('LegalCopyright', 'Copyright (c) 2026 BobZab. MIT License.'),
         StringStruct('OriginalFilename', 'PixelH8tr.exe'),
         StringStruct('ProductName', 'PixelH8tr'),
-        StringStruct('ProductVersion', '1.0.0')
+        StringStruct('ProductVersion', '1.0.1')
       ])
     ]),
     VarFileInfo([VarStruct('Translation', [1033, 1200])])
