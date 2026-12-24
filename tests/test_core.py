@@ -147,6 +147,11 @@ def test_surface_and_looks():
     assert flat.shape == (128, 128, 4)
 
 
+def test_look_notes_cover_every_look():
+    from pixelh8tr.looks import LOOKS, LOOK_NOTES
+    assert set(LOOK_NOTES) == set(LOOKS)
+
+
 def test_maps_and_seamless():
     from pixelh8tr import texmaps as TM
     img = PL.to_float(make_texture(64))
@@ -384,6 +389,103 @@ def test_gltf_datauri_to_glb():
     assert d2.load_image(0).shape == (128, 128, 4)
     assert "uri" not in d2.json["buffers"][0] and "uri" not in d2.json["images"][0]
     assert (d2.accessor(0) == doc.accessor(0)).all()
+
+
+def test_uv_padding_hides_gutter_colors():
+    """Pixel blocks on an island border must not pick up what lies outside the island (Blockbench template
+    colours, transparent gutter): it shows as coloured lines / holes along every face edge."""
+    from pixelh8tr import surface as SF
+    proj = Project(GLB)
+    # one triangle with a diagonal edge, on an otherwise unused texture
+    tri_uv = np.array([[0.1, 0.1], [0.9, 0.1], [0.1, 0.9]], np.float32)
+    proj.meshes = [dict(pos=np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], np.float32),
+                        nrm=np.array([[0, 0, 1]] * 3, np.float32), uv=tri_uv,
+                        idx=np.array([0, 1, 2], np.uint32), image=0, material={})]
+    proj._geo = None
+    src = proj.sources[0]
+    H, W = src.rgba.shape[:2]
+    cov = SF.uv_coverage(proj.geometry(), 0, H, W)
+    assert 0.2 < cov.mean() < 0.5
+    tex = np.zeros((H, W, 4), np.uint8)
+    tex[cov] = (200, 40, 40, 255)          # island: red
+    tex[~cov] = (0, 0, 255, 255)           # gutter: leftover template blue
+    tex[::7, ::5][~cov[::7, ::5]] = (0, 0, 0, 0)  # ...with transparent bits
+    src.rgba = tex
+    rng = np.random.default_rng(1)
+    w = rng.random((4000, 2))
+    w[w.sum(1) > 1] = 1 - w[w.sum(1) > 1]
+    uv = tri_uv[0] + w[:, :1] * (tri_uv[1] - tri_uv[0]) + w[:, 1:] * (tri_uv[2] - tri_uv[0])
+    for kw in (dict(), dict(working_res="Auto", fx_enable=True, bake=True, edge_highlight=0.0),
+               dict(resample="Area Average"), dict(blur_enable=True, blur_amount=4.0)):
+        out = proj.process(S(pixel_w=8, **kw)).images[0]
+        h, w_ = out.shape[:2]
+        px = out[(uv[:, 1] * h).astype(int), (uv[:, 0] * w_).astype(int)].astype(int)
+        assert (px[:, 3] == 255).all(), kw
+        assert (px[:, 0] > px[:, 2]).all(), kw  # never the gutter's blue
+
+
+def _two_group_project():
+    """Cube GLB re-wired as: Body (group) > Left (group) > left quad, plus a right quad directly in Body.
+    The quads use the left / right half of the texture."""
+    proj = Project(GLB)
+    proj.doc.json["scenes"] = [{"nodes": [0]}]
+    proj.doc.json["nodes"] = [{"name": "Body", "children": [1, 2]}, {"name": "Left", "children": [3]},
+                              {"name": "cubeR", "mesh": 0}, {"name": "cubeL", "mesh": 0}]
+
+    def quad(u0, u1, x0, node):
+        return dict(pos=np.array([[x0, 0, 0], [x0 + 1, 0, 0], [x0 + 1, 1, 0], [x0, 1, 0]], np.float32),
+                    nrm=np.array([[0, 0, 1]] * 4, np.float32),
+                    uv=np.array([[u0, 1], [u1, 1], [u1, 0], [u0, 0]], np.float32),
+                    idx=np.array([0, 1, 2, 0, 2, 3], np.uint32), image=0, material={}, node=node)
+    proj.meshes = [quad(0.0, 0.5, -1, 3), quad(0.5, 1.0, 0, 2)]
+    proj._geo = None
+    proj._tree = None
+    return proj
+
+
+def test_groups_tree_and_inheritance():
+    from pixelh8tr import groups as GR
+    proj = _two_group_project()
+    tree, mesh_group = proj.group_tree()
+    assert list(tree) == ["", "Body", "Body/Left"]
+    assert mesh_group == ["Body/Left", "Body"]
+    assert tree["Body"].children == ["Body/Left"] and tree["Body/Left"].meshes == [0]
+    base = S(pixel_w=4)
+    ov = GR.clean({"Body": {"brightness": 0.2}, "Body/Left": {"contrast": 0.3, "pixel_w": 99}, "Body/x": {}})
+    assert ov == {"Body": {"brightness": 0.2}, "Body/Left": {"contrast": 0.3}}  # global + empty dropped
+    left = GR.resolve(base, ov, "Body/Left")
+    assert (left.brightness, left.contrast, left.pixel_w) == (0.2, 0.3, 4)
+    body = GR.resolve(base, ov, "Body")
+    assert (body.brightness, body.contrast) == (0.2, 0.0)
+    assert GR.subtree(tree, "") == ["", "Body", "Body/Left"]
+
+
+def test_groups_process_per_group():
+    proj = _two_group_project()
+    lut = dict(quant_mode="Lookup Table", lut_source="Preset")
+    base = S(pixel_w=8, lut_preset="Grayscale 4", **lut)
+    plain = proj.process(base).images[0]
+    # no overrides, or overrides equal to the base: identical to plain processing
+    assert (proj.process(base, groups={}).images[0] == plain).all()
+    assert (proj.process(base, groups={"Body": {"lut_preset": "Grayscale 4"}}).images[0] == plain).all()
+    # Left gets its own palette; the right half keeps the base one
+    out = proj.process(base, groups={"Body/Left": {"lut_preset": "Handheld Green 4"}})
+    img = out.images[0]
+    h, w = img.shape[:2]
+    green = PL.to_uint8(P.PRESETS["Handheld Green 4"]())
+    gray = PL.to_uint8(P.PRESETS["Grayscale 4"]())
+
+    def colors(a):
+        return {tuple(c) for c in a[..., :3].reshape(-1, 3)}
+    margin = w // 8  # stay clear of the seam between the halves
+    assert colors(img[:, :w // 2 - margin]) <= {tuple(c) for c in green}
+    assert colors(img[:, w // 2 + margin:]) <= {tuple(c) for c in gray}
+    assert (img[:, w // 2 + margin:] == plain[:, w // 2 + margin:]).all()
+    assert out.grids[0].shape[:2] == plain.shape[:2] or out.images[0].shape == plain.shape
+    assert set(out.group_palettes) >= {"Body", "Body/Left"}
+    # a global key set on a group is ignored (pixel grid is shared)
+    same = proj.process(base, groups={"Body/Left": {"pixel_w": 2}}).images[0]
+    assert (same == plain).all()
 
 
 if __name__ == "__main__":

@@ -112,7 +112,7 @@ class Settings:
     fx_enable: bool = False
     fx_seed: int = 1
     edge_width: float = 1.0
-    edge_highlight: float = 0.35
+    edge_highlight: float = 0.0
     edge_wear: float = 0.0
     wear_breakup: float = 0.6
     wear_color: str = "#c8c4b8"
@@ -477,10 +477,11 @@ def resize_area(img, h, w):
     return np.clip(out, 0, 1)
 
 
-def working_image(img, s: Settings):
-    """Resize the source to the working resolution (nearest for upscale, area average for downscale)."""
+def working_image(img, s: Settings, size=None):
+    """Resize the source to the working resolution (nearest for upscale, area average for downscale).
+    size=(h, w) forces a working size (per-group processing shares one size across groups)."""
     H, W = img.shape[:2]
-    h, w = working_size(H, W, s)
+    h, w = size if size is not None else working_size(H, W, s)
     if (h, w) == (H, W):
         out = img
     elif h >= H and h % H == 0 and w % W == 0:

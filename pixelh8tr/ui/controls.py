@@ -2,7 +2,7 @@
 import os
 
 from PySide6.QtCore import Signal, Qt, QObject, QEvent
-from PySide6.QtWidgets import (QWidget, QVBoxLayout, QFormLayout, QComboBox, QCheckBox, QSpinBox, QLabel,
+from PySide6.QtWidgets import (QTabWidget, QWidget, QVBoxLayout, QFormLayout, QComboBox, QCheckBox, QSpinBox, QLabel,
                                QHBoxLayout, QLineEdit, QPushButton, QFileDialog, QListWidget, QListWidgetItem,
                                QStackedWidget, QScrollArea, QFrame, QSizePolicy, QAbstractSpinBox, QSlider,
                                QApplication)
@@ -11,7 +11,7 @@ from .. import pipeline as PL
 from .. import palette as P
 from .. import dither as D
 from ..color import COLOR_SPACES
-from ..looks import LOOKS, apply_look
+from ..looks import LOOKS, LOOK_NOTES, apply_look
 from .. import texmaps as TM
 from .widgets import SliderSpin, Section, ColorButton, PaletteStrip
 
@@ -204,6 +204,29 @@ def guard_wheel(root, scroll=None):
         w.installEventFilter(g)
 
 
+# Go-To quick sliders: (label, setting, min, max, step, integer, settings switched on alongside, tooltip)
+GOTOS = [
+    ("Colors", "gen_count", 2, 256, 1, True, {"quant_mode": "Generate Palette"},
+     "Number of colors. Switches quantization to Generate Palette (the palette is built from your texture)."),
+    ("Pixel Size", "pixel_w", 1, 32, 1, True, {"pixelate": True, "size_mode": "Pixel Size"},
+     "Size of one output pixel, in working-resolution texels. Bigger = chunkier."),
+    ("Dither", "dither_strength", 0, 2, 0.01, False,
+     {"dither_mode": lambda m: "Ordered (2-Color Blend)" if m == "None" else m},
+     "How strongly colors are dithered together. Turns on 2-color ordered dithering if dithering was off."),
+    ("Brightness", "brightness", -1, 1, 0.01, False, {}, "Overall brightness (before the palette)."),
+    ("Contrast", "contrast", -1, 2, 0.01, False, {}, "Contrast (before the palette)."),
+    ("Saturation", "saturation", -1, 2, 0.01, False, {}, "Color saturation (before the palette)."),
+    ("Lighting", "light_intensity", 0, 3, 0.01, False, {"bake": True},
+     "Strength of the baked light. Turns on the lighting bake (shadows, AO) for models."),
+    ("Grunge", "noise_amount", 0, 1, 0.01, False, {"fx_enable": True},
+     "World-space grunge noise. Turns on surface detail."),
+    ("Dirt", "dirt_amount", 0, 1, 0.01, False, {"fx_enable": True},
+     "Dirt in corners and creases. Turns on surface detail."),
+    ("Edge Wear", "edge_wear", 0, 1, 0.01, False, {"fx_enable": True},
+     "Chipped paint on outer edges. Turns on surface detail."),
+]
+
+
 class ControlPanel(QWidget):
     changed = Signal()
     exportPalette = Signal()
@@ -236,7 +259,37 @@ class ControlPanel(QWidget):
     # ------------------------------------------------------------------ binding helpers
     def _emit(self):
         if not self._suspend:
+            self._sync_gotos()
             self.changed.emit()
+
+    def _sync_gotos(self):
+        """Go-To sliders mirror settings that also have their own control further down: keep them in step."""
+        for r in getattr(self, "_goto_refreshers", []):
+            r()
+
+    def _goto(self, form, label, attr, lo, hi, step, integer, side, tip):
+        """A quick slider that also switches on whatever its setting needs to have a visible effect."""
+        w = SliderSpin(lo, hi, step, 2 if step >= 0.01 else 3, integer)
+        w.setToolTip(tip)
+
+        def changed(v):
+            setattr(self.s, attr, int(v) if integer else float(v))
+            for k, val in side.items():
+                cur = getattr(self.s, k)
+                if callable(val):
+                    val = val(cur)
+                if cur != val:
+                    setattr(self.s, k, val)
+            self.refresh()  # show the side effects in the full controls below
+            self._emit()
+        w.valueChanged.connect(changed)
+        ref = (lambda: w.setValue(getattr(self.s, attr)))
+        self._refreshers.append(ref)
+        self._goto_refreshers.append(ref)
+        lab = QLabel(label)
+        lab.setToolTip(tip)
+        form.addRow(lab, w)
+        return w
 
     def _form(self, section):
         f = QFormLayout(section.body)
@@ -337,20 +390,40 @@ class ControlPanel(QWidget):
         self.tex_list.itemChanged.connect(lambda *_: self.sourcesChanged.emit())
         f.addRow(self.tex_list)
 
-        # looks
-        sec, f = self._section("Looks (One-Click Presets)")
+        # looks: one-shot presets + go-to quick sliders
+        sec, f = self._section("Looks")
+        tabs = QTabWidget()
+        tabs.setDocumentMode(True)
+        shots = QWidget()
+        sv = QVBoxLayout(shots)
+        sv.setContentsMargins(0, 4, 0, 0)
         lb = QWidget()
         lh = QHBoxLayout(lb)
         lh.setContentsMargins(0, 0, 0, 0)
         self.look_combo = QComboBox()
         self.look_combo.addItems(list(LOOKS))
         self.look_combo.setToolTip("Complete styles for flat-color models: surface detail + lighting + palette + "
-                                   "dither.\nApply one, then fine-tune any setting below.")
+                                   "dither.\nApply one, then fine-tune with Go-Tos or any setting below.")
+        self.look_combo.currentTextChanged.connect(lambda n: self.look_desc.setText(LOOK_NOTES.get(n, "")))
         ab = QPushButton("Apply")
         ab.clicked.connect(self._apply_look)
         lh.addWidget(self.look_combo, 1)
         lh.addWidget(ab)
-        f.addRow(lb)
+        sv.addWidget(lb)
+        self.look_desc = QLabel(LOOK_NOTES.get(self.look_combo.currentText(), ""))
+        self.look_desc.setWordWrap(True)
+        self.look_desc.setStyleSheet("color: #9aa0aa;")
+        sv.addWidget(self.look_desc)
+        tabs.addTab(shots, "One-Shots")
+        goto = QWidget()
+        gf = QFormLayout(goto)
+        gf.setContentsMargins(0, 4, 0, 0)
+        gf.setLabelAlignment(Qt.AlignRight)
+        self._goto_refreshers = []
+        for label, attr, lo, hi, step, integer, side, tip in GOTOS:
+            self._goto(gf, label, attr, lo, hi, step, integer, side, tip)
+        tabs.addTab(goto, "Go-Tos")
+        f.addRow(tabs)
 
         # pixelate
         sec, f = self._section("Pixelate")

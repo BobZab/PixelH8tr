@@ -1,7 +1,8 @@
 """A loaded asset (GLB/glTF model or a plain image) plus the logic to filter all of its textures."""
 import os
 import time
-from dataclasses import dataclass, field
+import json
+from dataclasses import dataclass, field, asdict
 
 import numpy as np
 from PIL import Image
@@ -11,9 +12,23 @@ from .gltf_io import GltfDocument
 from . import surface as SF
 from . import texmaps as TM
 from . import paint as PT
+from . import groups as GR
 
 MODEL_EXTS = (".glb", ".gltf")
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".tga", ".bmp", ".webp", ".gif")
+
+
+# settings only used after the grid is built (quantize, dither, alpha, output, maps, export)
+_FINISH_KEYS = frozenset(GR.PALETTE_KEYS) | {
+    "bits_r", "bits_g", "bits_b", "link_bits", "gen_shared", "map_space", "map_luma_weight",
+    "dither_mode", "dither_pattern", "dither_custom_path", "dither_strength", "dither_scale", "dither_offset_x",
+    "dither_offset_y", "dither_kernel", "dither_serpentine", "alpha_mode", "alpha_threshold",
+    "output_size", "output_mult", "force_nearest", "gltf_filter", "embed_maps"}
+
+
+def _grid_key(s):
+    d = asdict(s)
+    return json.dumps({k: v for k, v in d.items() if k not in _FINISH_KEYS}, sort_keys=True)
 
 
 @dataclass
@@ -40,6 +55,7 @@ class ProcessOutput:
     palette: object = None
     colors: int = 0
     ms: float = 0.0
+    group_palettes: dict = field(default_factory=dict)  # group path -> palette (per-group processing only)
 
 
 class Project:
@@ -51,6 +67,12 @@ class Project:
         self.sources = []
         self._geo = None
         self._rasters = {}
+        self._coverage = {}
+        self._padded_src = {}
+        self._owners = {}
+        self._path_pass = {}
+        self._grid_cache = {}
+        self._tree = None
         self.fx_cache = {}
         self._work_cache = {}
         self.paint = PT.LayerStore()
@@ -87,6 +109,24 @@ class Project:
             self._rasters[key] = SF.UVRaster(self.geometry(), src.index, H, W)
         return self._rasters[key]
 
+    def coverage(self, src: Source, H, W):
+        """Texels of this image covered by the model's UV islands at H x W (None for plain images)."""
+        if not self.meshes:
+            return None
+        key = (src.index, H, W)
+        if key not in self._coverage:
+            if len(self._coverage) > 8:
+                self._coverage.clear()
+            self._coverage[key] = SF.uv_coverage(self.geometry(), src.index, H, W)
+        return self._coverage[key]
+
+    def pad(self, src: Source, img, px_scale):
+        """UV padding (see surface.pad_islands): extend each island's colours into its gutter."""
+        cov = self.coverage(src, *img.shape[:2])
+        if cov is None or not cov.any():
+            return img
+        return SF.pad_islands(img, cov, SF.pad_margin(px_scale))
+
     def fx_for(self, src: Source, s: PL.Settings):
         """Callable that applies surface detail + lighting to a working-res image of this source."""
         if not self.meshes:
@@ -96,9 +136,12 @@ class Project:
             H, W = img.shape[:2]
             r = self.raster_for(src, H, W)
             cache = self.fx_cache.setdefault((src.index, H, W), {})
-            if len(cache) > 24:
+            if len(cache) > 64:  # several groups can each keep their own fx entries
                 cache.clear()
-            return SF.bake(img, self.geometry(), r, s, cache, px_scale)
+            out = SF.bake(img, self.geometry(), r, s, cache, px_scale)
+            # re-pad from the lit islands: the bake only reaches a thin ring outside them, and un-lit gutter
+            # texels mixed into border pixels would draw light/dark lines along every face edge
+            return SF.pad_islands(out, r.core, SF.pad_margin(px_scale))
         return fx
 
     def _image_fx(self, src, s):
@@ -123,60 +166,200 @@ class Project:
                 out.append(src)
         return out
 
-    def process(self, s: PL.Settings, locked_palette=None, compose_over=True):
-        """Run the filter on every enabled texture."""
+    # ------------------------------------------------------------------ groups
+    def group_tree(self):
+        """(groups {path: Group}, mesh_group [path per mesh]) - see groups.build_tree."""
+        if self._tree is None:
+            self._tree = GR.build_tree(self.doc, self.meshes)
+        return self._tree
+
+    def _passes(self, s, groups):
+        """Distinct effective settings among the model's groups -> (list of Settings, triangle -> pass id).
+        A single pass (no per-group differences) returns (settings, None)."""
+        overrides = GR.clean(groups)
+        if not overrides or not self.meshes:
+            return [s], None
+        _, mesh_group = self.group_tree()
+        index, passes, per_mesh = {}, [], []
+        for path in mesh_group:
+            eff = GR.resolve(s, overrides, path)
+            k = eff.to_json()
+            if k not in index:
+                index[k] = len(passes)
+                passes.append(eff)
+            per_mesh.append(index[k])
+        self._path_pass = {path: per_mesh[i] for i, path in enumerate(mesh_group)}
+        if len(passes) == 1:
+            return passes, None
+        tri_pass = np.concatenate([np.full(len(m["idx"]) // 3, pid, np.int32)
+                                   for m, pid in zip(self.meshes, per_mesh)])
+        return passes, tri_pass
+
+    def _group_pass(self, path, s, groups, passes):
+        """Pass id whose settings a group (even one without meshes of its own) resolves to."""
+        if path in self._path_pass:
+            return self._path_pass[path]
+        k = GR.resolve(s, GR.clean(groups), path).to_json()
+        return next((i for i, p in enumerate(passes) if p.to_json() == k), None)
+
+    def _owner(self, src, work_hw, grid_hw, tri_pass, n_pass):
+        """Per grid cell: which pass (group settings) owns it. Decided at working resolution (majority of
+        the cell's texels), then grown into the UV gutters so border cells follow their island."""
+        key = (src.index, work_hw, grid_hw, n_pass, hash(tri_pass.tobytes()))
+        if key in self._owners:
+            return self._owners[key]
+        lab = SF.uv_labels(self.geometry(), src.index, *work_hw, tri_pass)
+        if tuple(grid_hw) != tuple(work_hw):
+            gh, gw = grid_hw
+            frac = np.stack([PL.resize_area(np.repeat((lab == p).astype(np.float32)[..., None], 4, -1), gh, gw)[..., 3]
+                             for p in range(n_pass)])
+            own = np.argmax(frac, 0).astype(np.int32)
+            own[frac.max(0) <= 0] = -1
+        else:
+            own = lab
+        own = SF.fill_labels(own, 3)
+        own[own < 0] = 0  # far from any island: never visible
+        if len(self._owners) > 8:
+            self._owners.clear()
+        self._owners[key] = own
+        return own
+
+    # ------------------------------------------------------------------ processing
+    def _work_image(self, src, s, work_hw):
+        """Working-resolution copy of a source (+ under paint), UV-padded and blurred; cached."""
+        under = self.paint.get(src.index, "under")
+        blur_key = (s.blur_amount, s.blur_steps, s.blur_linear, s.blur_dither, s.blur_3d, s.blur_alpha,
+                    s.blur_mask_path, s.blur_mask_invert, s.lv_in_black, s.lv_in_white, s.lv_gamma,
+                    s.lv_out_black, s.lv_out_white) if s.blur_enable else None
+        wh, ww = work_hw
+        work_scale = PL.px_per_cell(wh, ww, s) if s.pixelate else 1.0
+        wkey = (src.index, tuple(work_hw), s.seamless, s.seamless_method, round(s.seamless_width, 4),
+                self.paint.version if under is not None else -1, blur_key, SF.pad_margin(work_scale))
+        img = self._work_cache.get(wkey)
+        if img is None:
+            base = src.rgba if under is None else PT.alpha_over(src.rgba, under)
+            img = PL.working_image(PL.to_float(base), s, tuple(work_hw))
+            img = self.pad(src, img, work_scale)  # before blur too, so gutters never blur into islands
+            if s.blur_enable:
+                from .blur import apply_blur
+                r = self.raster_for(src, *img.shape[:2]) if (self.meshes and s.blur_3d) else None
+                img = apply_blur(img, s, r, self.geometry() if r is not None else None)
+            mine = [k for k in self._work_cache if k[0] == src.index]
+            for k in mine[:-3]:  # keep a few per source (one per group blur setting)
+                del self._work_cache[k]
+            self._work_cache[wkey] = img
+        return img
+
+    def _grid(self, src, s, work_hw):
+        """Stages 1-3 (fx/lighting, resample, adjust) for one source with one set of settings."""
+        img = self._work_image(src, s, work_hw)
+        if PL.needs_working_image(s):
+            return PL.prepare_grid(img, s, self.fx_for(src, s)), img
+        # sample the full-resolution source straight onto the grid
+        gdims = PL.grid_dims(*img.shape[:2], s)
+        under = self.paint.get(src.index, "under")
+        full = self._padded_full(src, under, src.rgba.shape[1] / max(gdims[1], 1))
+        return PL.prepare_grid(full, s, None, gdims), img
+
+    def process(self, s: PL.Settings, locked_palette=None, compose_over=True, groups=None):
+        """Run the filter on every enabled texture. groups: per-group overrides (see groups.py)."""
         t0 = time.perf_counter()
         res = ProcessOutput()
         colors = self.color_sources(s)
-        grids = {}
         work = {}
         work_imgs = {}
-        if PL.is_identity(s):
+        passes, tri_pass = self._passes(s, groups)
+        if all(PL.is_identity(p) for p in passes):
             return self._identity(s, colors, t0, compose_over)
+        single = tri_pass is None
+        if single:
+            s = passes[0]  # every group shares the same settings (possibly all overridden alike)
+        # one working size for every group: large enough for whichever group needs effects
+        probe = s.copy()
+        probe.fx_enable = any(p.fx_enable for p in passes)
+        probe.bake = any(p.bake for p in passes)
+        probe.blur_enable = any(p.blur_enable for p in passes)
+        grids = [{} for _ in passes]   # pass -> source index -> grid
+        owners = {}                    # source index -> per-cell pass id (grouped only)
         for src in colors:
-            under = self.paint.get(src.index, "under")
-            blur_key = (s.blur_amount, s.blur_steps, s.blur_linear, s.blur_dither, s.blur_3d, s.blur_alpha,
-                        s.blur_mask_path, s.blur_mask_invert, s.lv_in_black, s.lv_in_white, s.lv_gamma,
-                        s.lv_out_black, s.lv_out_white) if s.blur_enable else None
-            wkey = (src.index, s.working_res, s.seamless, s.seamless_method, round(s.seamless_width, 4),
-                    self.paint.version if under is not None else -1, s.pixelate, s.fx_enable or s.bake, blur_key)
-            img = self._work_cache.get(wkey)
-            if img is None:
-                base = src.rgba if under is None else PT.alpha_over(src.rgba, under)
-                img = PL.working_image(PL.to_float(base), s)
-                if s.blur_enable:
-                    from .blur import apply_blur
-                    r = self.raster_for(src, *img.shape[:2]) if (self.meshes and s.blur_3d) else None
-                    img = apply_blur(img, s, r, self.geometry() if r is not None else None)
-                self._work_cache = {k: v for k, v in self._work_cache.items() if k[0] != src.index}
-                self._work_cache[wkey] = img
-            work[src.index] = img.shape[:2]
-            work_imgs[src.index] = img
-            if PL.needs_working_image(s):
-                grids[src.index] = PL.prepare_grid(img, s, self.fx_for(src, s))
-            else:  # sample the full-resolution source straight onto the grid
-                full = PL.to_float(src.rgba if under is None else PT.alpha_over(src.rgba, under))
-                grids[src.index] = PL.prepare_grid(full, s, None, PL.grid_dims(*img.shape[:2], s))
+            work_hw = PL.working_size(*src.rgba.shape[:2], probe)
+            work[src.index] = work_hw
+            own = None
+            if not single:
+                own = owners[src.index] = self._owner(src, work_hw, PL.grid_dims(*work_hw, s), tri_pass, len(passes))
+            for pid, p in enumerate(passes):
+                if own is not None and not (own == pid).any():
+                    continue
+                # stages 1-3 depend only on these settings: reuse them when just the palette / dither /
+                # alpha changed, or when another group was edited
+                gkey = (src.index, work_hw, self.paint.version, _grid_key(p))
+                hit = self._grid_cache.get(gkey)
+                if hit is None:
+                    hit = self._grid(src, p, work_hw)
+                    self._grid_cache[gkey] = hit
+                    for k in list(self._grid_cache)[:-max(8, 2 * len(passes))]:
+                        del self._grid_cache[k]
+                g, img = hit
+                grids[pid][src.index] = g
+                work_imgs.setdefault(src.index, img)
 
-        pal = None
-        if s.quant_mode == "Lookup Table":
-            pal = PL.resolve_lut(s)
-        elif s.quant_mode == "Generate Palette":
-            if locked_palette is not None:
-                pal = locked_palette
-            elif grids and s.gen_shared:
-                pal = PL.generate_from_grids(list(grids.values()), s)
-        res.palette = pal
+        # palettes: groups whose palette settings agree share one (generated from all their cells)
+        pals = {}  # (pass id, source index) -> palette
+        gen_cache = {}
+        for pid, p in enumerate(passes):
+            for src in colors:
+                if src.index not in grids[pid]:
+                    continue
+                if p.quant_mode == "Lookup Table":
+                    pals[(pid, src.index)] = PL.resolve_lut(p)
+                elif p.quant_mode == "Generate Palette":
+                    if locked_palette is not None:
+                        pals[(pid, src.index)] = locked_palette
+                        continue
+                    gk = (GR.palette_key(p), None if s.gen_shared else src.index)
+                    if gk not in gen_cache:
+                        members = [q for q, pp in enumerate(passes) if GR.palette_key(pp) == gk[0]]
+                        cells = []
+                        for q in members:
+                            for idx, g in grids[q].items():
+                                if gk[1] is not None and idx != gk[1]:
+                                    continue
+                                own = owners.get(idx)
+                                cells.append(g if own is None else g[own == q][:, None])
+                        gen_cache[gk] = PL.generate_from_grids(cells, p) if cells else None
+                    pals[(pid, src.index)] = gen_cache[gk]
+        if not single and colors:
+            first = colors[0].index
+            tree, _ = self.group_tree()
+            for path in tree:
+                pid = self._group_pass(path, s, groups, passes)
+                if pid is not None and pals.get((pid, first)) is not None:
+                    res.group_palettes[path] = pals[(pid, first)]
+        res.palette = None
+        for pid in range(len(passes)):  # palette to show: the whole-model settings' pass first
+            for src in colors:
+                if pals.get((pid, src.index)) is not None:
+                    res.palette = pals[(pid, src.index)]
+                    break
+            if res.palette is not None:
+                break
 
         ref_grid = None
         for src in colors:
-            g = grids[src.index]
-            p = pal
-            if s.quant_mode == "Generate Palette" and p is None:
-                p = PL.generate_from_grids([g], s)
-                if res.palette is None:
-                    res.palette = p
-            fg = PL.finish_grid(g, s, p)
+            own = owners.get(src.index)
+            fg = None
+            for pid, p in enumerate(passes):
+                g = grids[pid].get(src.index)
+                if g is None:
+                    continue
+                f = PL.finish_grid(g, p, pals.get((pid, src.index)))
+                if own is None:
+                    fg = f
+                else:
+                    if fg is None:
+                        fg = np.zeros_like(f)
+                    m = own == pid
+                    fg[m] = f[m]
             H, W = work[src.index]
             res.grids[src.index] = fg
             res.images[src.index] = PL.to_uint8(PL.size_output(fg, H, W, s, src.rgba.shape[:2]))
@@ -224,6 +407,17 @@ class Project:
             res.colors = PL.count_colors(np.concatenate([g.reshape(-1, 1, 4) for g in res.grids.values()]))
         res.ms = (time.perf_counter() - t0) * 1000
         return res
+
+    def _padded_full(self, src, under, px_scale):
+        """Full-resolution source (+ under paint) as float, UV-padded; cached per paint version and margin."""
+        key = (src.index, self.paint.version if under is not None else -1, SF.pad_margin(px_scale))
+        hit = self._padded_src.get(src.index)
+        if hit is not None and hit[0] == key:
+            return hit[1]
+        full = PL.to_float(src.rgba if under is None else PT.alpha_over(src.rgba, under))
+        full = self.pad(src, full, px_scale)
+        self._padded_src[src.index] = (key, full)
+        return full
 
     def _identity(self, s, colors, t0, compose_over):
         """Nothing enabled: output the original textures untouched (plus any paint)."""

@@ -179,6 +179,112 @@ class UVRaster:
             self.mask = m | grow
 
 
+# =========================================================================== UV padding
+
+
+def uv_labels(geo: Geometry, image_index, H, W, tri_label=None):
+    """(H,W) int32: per texel, the label of the triangle (of this image) whose UV area contains the texel
+    centre (tri_label[t], or 0 when no labels are given); -1 where no triangle covers the texel."""
+    lab = np.full((H, W), -1, np.int32)
+    sel = np.nonzero(geo.tri_img == image_index)[0]
+    scale = np.array([W, H], np.float32)
+    for t in sel:
+        p = geo.tri_uv[t] * scale
+        x0, y0 = np.floor(p.min(0)).astype(int)
+        x1, y1 = np.ceil(p.max(0)).astype(int)
+        x0, y0, x1, y1 = max(x0, 0), max(y0, 0), min(x1, W), min(y1, H)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        xs, ys = np.meshgrid(np.arange(x0, x1) + 0.5, np.arange(y0, y1) + 0.5)
+        (ax, ay), (bx, by), (cx, cy) = p
+        den = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy)
+        if abs(den) < 1e-12:
+            continue
+        w0 = ((by - cy) * (xs - cx) + (cx - bx) * (ys - cy)) / den
+        w1 = ((cy - ay) * (xs - cx) + (ax - cx) * (ys - cy)) / den
+        w2 = 1 - w0 - w1
+        inside = (w0 >= -1e-4) & (w1 >= -1e-4) & (w2 >= -1e-4)
+        lab[y0:y1, x0:x1][inside] = 0 if tri_label is None else int(tri_label[t])
+    return lab
+
+
+def uv_coverage(geo: Geometry, image_index, H, W):
+    """(H,W) bool: texels whose centre lies inside a triangle that uses this image."""
+    return uv_labels(geo, image_index, H, W) >= 0
+
+
+_OFFS8 = [(dy, dx) for dy in (-1, 0, 1) for dx in (-1, 0, 1) if dy or dx]
+
+
+def _frontier(known):
+    """Unknown texels with at least one known 8-neighbour -> (ys, xs)."""
+    grow = np.zeros_like(known)
+    grow[1:] |= known[:-1]
+    grow[:-1] |= known[1:]
+    grow[:, 1:] |= known[:, :-1]
+    grow[:, :-1] |= known[:, 1:]
+    grow[1:, 1:] |= known[:-1, :-1]
+    grow[1:, :-1] |= known[:-1, 1:]
+    grow[:-1, 1:] |= known[1:, :-1]
+    grow[:-1, :-1] |= known[1:, 1:]
+    return np.nonzero(grow & ~known)
+
+
+def _neighbours(ys, xs, H, W, dy, dx):
+    ny, nx = ys + dy, xs + dx
+    ok = (ny >= 0) & (ny < H) & (nx >= 0) & (nx < W)
+    return np.where(ok, ny, 0), np.where(ok, nx, 0), ok
+
+
+def fill_labels(lab, margin):
+    """Grow labels (>= 0) into unlabelled cells (-1), up to `margin` cells, taking a neighbour's label."""
+    lab = lab.copy()
+    H, W = lab.shape
+    for _ in range(int(margin)):
+        ys, xs = _frontier(lab >= 0)
+        if not len(ys):
+            break
+        best = np.full(len(ys), -1, np.int32)
+        for dy, dx in _OFFS8:
+            ny, nx, ok = _neighbours(ys, xs, H, W, dy, dx)
+            v = lab[ny, nx]
+            take = ok & (best < 0) & (v >= 0)
+            best[take] = v[take]
+        lab[ys, xs] = best
+    return lab
+
+
+def pad_islands(img, mask, margin):
+    """UV padding: fill texels outside the UV islands (mask False), up to `margin` texels away, with the
+    average of their already-filled neighbours, so the islands' own colours extend into the gutters.
+    Pixel blocks straddling an island border then never pick up leftover template colours, transparent
+    gutter or un-lit texels (which show as coloured / light lines along face edges on the model)."""
+    if mask is None or not mask.any() or mask.all() or margin <= 0:
+        return img
+    out = img.copy()
+    known = mask.copy()
+    H, W = known.shape
+    for _ in range(int(margin)):
+        ys, xs = _frontier(known)
+        if not len(ys):
+            break
+        acc = np.zeros((len(ys), out.shape[2]), out.dtype)
+        cnt = np.zeros(len(ys), np.float32)
+        for dy, dx in _OFFS8:
+            ny, nx, ok = _neighbours(ys, xs, H, W, dy, dx)
+            k = ok & known[ny, nx]
+            acc += out[ny, nx] * k[:, None]
+            cnt += k
+        out[ys, xs] = acc / np.maximum(cnt, 1)[:, None]
+        known[ys, xs] = True
+    return out
+
+
+def pad_margin(px_scale):
+    """Gutter width (texels) that covers any pixel block / resample footprint straddling an island edge."""
+    return int(min(64, math.ceil(max(px_scale, 1.0) * 1.5) + 2))
+
+
 # =========================================================================== plain images (no model)
 # A flat texture is treated as a wall facing the viewer (+Z, image "up" = +Y). Its own brightness acts as
 # a height field, so lighting, AO and edge effects follow the shapes painted in the picture.

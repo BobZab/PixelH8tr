@@ -128,6 +128,8 @@ FILTERS = ["Nearest", "Bilinear", "N64 3-Point"]
 class Viewport(QOpenGLWidget):
     # painting: (image index, u, v, phase 'press'|'move'|'release', alt held)
     paintRequest = Signal(int, float, float, str, bool)
+    # click without dragging (Navigate tool): (mesh index or -1, Ctrl/Shift held)
+    meshClicked = Signal(int, bool)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -136,6 +138,9 @@ class Viewport(QOpenGLWidget):
         self._painting = False
         self._sub_dirty = {}
         self._pick_tris = None
+        self._press_pos = None
+        self.highlight = set()    # mesh indices outlined (selected groups)
+        self.show_highlight = True
         self.setMinimumSize(300, 300)
         self.setFocusPolicy(Qt.StrongFocus)
         self.meshes = []
@@ -181,22 +186,38 @@ class Viewport(QOpenGLWidget):
     def _ensure_pick(self):
         if self._pick_tris is not None:
             return
-        tris, uvs, imgs = [], [], []
-        for m in self.meshes:
+        tris, uvs, imgs, mids = [], [], [], []
+        for mi, m in enumerate(self.meshes):
             t = m["idx"].reshape(-1, 3)
             tris.append(m["pos"][t])
             uvs.append(m["uv"][t])
             imgs.append(np.full(len(t), -1 if m["image"] is None else m["image"], np.int64))
+            mids.append(np.full(len(t), mi, np.int64))
         if tris:
             self._pick_tris = (np.concatenate(tris).astype(np.float64), np.concatenate(uvs).astype(np.float64),
-                               np.concatenate(imgs))
+                               np.concatenate(imgs), np.concatenate(mids))
         else:
-            self._pick_tris = (np.zeros((0, 3, 3)), np.zeros((0, 3, 2)), np.zeros(0, np.int64))
+            self._pick_tris = (np.zeros((0, 3, 3)), np.zeros((0, 3, 2)), np.zeros(0, np.int64), np.zeros(0, np.int64))
 
     def pick(self, x, y):
         """Ray-cast the mouse position -> (image index, u, v) of the nearest textured surface, or None."""
+        r = self._raycast(x, y, textured=True)
+        if r is None:
+            return None
+        k, u, v = r
+        _, uvt, img, _ = self._pick_tris
+        uv = uvt[k, 0] * (1 - u - v) + uvt[k, 1] * u + uvt[k, 2] * v
+        return int(img[k]), float(uv[0]), float(uv[1])
+
+    def pick_mesh(self, x, y):
+        """Ray-cast the mouse position -> index of the nearest mesh under it, or -1."""
+        r = self._raycast(x, y, textured=False)
+        return -1 if r is None else int(self._pick_tris[3][r[0]])
+
+    def _raycast(self, x, y, textured):
+        """Nearest triangle under the mouse -> (triangle index, barycentric u, v), or None."""
         self._ensure_pick()
-        tri, uvt, img = self._pick_tris
+        tri, uvt, img, _ = self._pick_tris
         if not len(tri):
             return None
         mvp, eye = self._camera()
@@ -219,13 +240,18 @@ class Viewport(QOpenGLWidget):
         qv = np.cross(tv, e1)
         v = np.sum(d * qv, 1) * inv_det
         t = np.sum(e2 * qv, 1) * inv_det
-        hit = ok & (u >= 0) & (v >= 0) & (u + v <= 1) & (t > 0) & (img >= 0)
+        hit = ok & (u >= 0) & (v >= 0) & (u + v <= 1) & (t > 0)
+        if textured:
+            hit &= img >= 0
         if not hit.any():
             return None
         t = np.where(hit, t, np.inf)
         k = int(np.argmin(t))
-        uv = uvt[k, 0] * (1 - u[k] - v[k]) + uvt[k, 1] * u[k] + uvt[k, 2] * v[k]
-        return int(img[k]), float(uv[0]), float(uv[1])
+        return k, float(u[k]), float(v[k])
+
+    def set_highlight(self, meshes):
+        self.highlight = set(meshes)
+        self.update()
 
     def set_image(self, idx, rgba):
         self.images[idx] = rgba
@@ -436,7 +462,34 @@ class Viewport(QOpenGLWidget):
                 self._draw(d, loc)
             GL.glDepthMask(True)
             GL.glDisable(GL.GL_BLEND)
+        if self.highlight and self.show_highlight:
+            self._draw_outline(mvp)
         GL.glBindVertexArray(0)
+
+    def _draw_outline(self, mvp):
+        """Wireframe over the selected groups' meshes (drawn on top, slightly see-through)."""
+        GL.glUseProgram(self.gprog)
+        GL.glUniformMatrix4fv(GL.glGetUniformLocation(self.gprog, "uMVP"), 1, GL.GL_TRUE, mvp)
+        GL.glEnable(GL.GL_BLEND)
+        GL.glBlendFunc(GL.GL_SRC_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA)
+        GL.glPolygonMode(GL.GL_FRONT_AND_BACK, GL.GL_LINE)
+        GL.glDepthFunc(GL.GL_LEQUAL)
+        col = GL.glGetUniformLocation(self.gprog, "uColor")
+        for passno, (alpha, depth) in enumerate(((0.25, False), (0.9, True))):
+            # faint pass ignores depth (shows hidden parts), strong pass only where visible
+            if depth:
+                GL.glEnable(GL.GL_DEPTH_TEST)
+            else:
+                GL.glDisable(GL.GL_DEPTH_TEST)
+            GL.glUniform4f(col, 0.95, 0.6, 0.35, alpha)
+            for i, d in enumerate(self._draws):
+                if i in self.highlight:
+                    GL.glBindVertexArray(d["vao"])
+                    GL.glDrawElements(GL.GL_TRIANGLES, d["count"], GL.GL_UNSIGNED_INT, None)
+        GL.glPolygonMode(GL.GL_FRONT_AND_BACK, GL.GL_FILL)
+        GL.glDepthFunc(GL.GL_LESS)
+        GL.glEnable(GL.GL_DEPTH_TEST)
+        GL.glDisable(GL.GL_BLEND)
 
     def _draw(self, d, loc):
         mat = d["material"]
@@ -467,11 +520,18 @@ class Viewport(QOpenGLWidget):
 
     def mousePressEvent(self, e):
         self._last = e.position().toPoint()
+        self._press_pos = self._last if (e.button() == Qt.LeftButton and not self.paint_mode) else None
         if self.paint_mode and e.button() == Qt.LeftButton:
             self._painting = True
             self._emit_paint(e, "press")
 
     def mouseReleaseEvent(self, e):
+        if self._press_pos is not None and e.button() == Qt.LeftButton:
+            d = e.position().toPoint() - self._press_pos
+            self._press_pos = None
+            if abs(d.x()) + abs(d.y()) <= 3:  # a click, not an orbit drag
+                add = bool(e.modifiers() & (Qt.ControlModifier | Qt.ShiftModifier))
+                self.meshClicked.emit(self.pick_mesh(e.position().x(), e.position().y()), add)
         if self._painting and e.button() == Qt.LeftButton:
             self._painting = False
             self._emit_paint(e, "release")

@@ -13,10 +13,11 @@ from .project import Project, MODEL_EXTS, IMAGE_EXTS
 
 
 def load_settings(path):
+    """-> (settings, per-group overrides). Group overrides only apply to models that have those groups."""
     if not path:
-        return PL.Settings()
+        return PL.Settings(), {}
     d = json.load(open(path))
-    return PL.Settings.from_dict(d.get("settings", d))
+    return PL.Settings.from_dict(d.get("settings", d)), d.get("groups", {}) if "settings" in d else {}
 
 
 def main(argv=None):
@@ -30,7 +31,7 @@ def main(argv=None):
                     help="Override a setting, e.g. --set pixel_w=8 --set quant_mode='Generate Palette'")
     a = ap.parse_args(argv)
 
-    s = load_settings(a.preset)
+    s, groups = load_settings(a.preset)
     for kv in a.set:
         k, v = kv.split("=", 1)
         if not hasattr(s, k):
@@ -53,7 +54,7 @@ def main(argv=None):
 
     for f in files:
         proj = Project(f)
-        out = proj.process(s)
+        out = proj.process(s, groups=groups)
         if a.output and not multi:
             dst = a.output
         elif a.output:

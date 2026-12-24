@@ -195,7 +195,7 @@ class GltfDocument:
                                     "baseColorFactor": pbr.get("baseColorFactor", [1, 1, 1, 1]),
                                     "doubleSided": mat.get("doubleSided", False)}
                     out.append(dict(pos=wp.astype(np.float32), nrm=wn.astype(np.float32), uv=uv, idx=idx,
-                                    image=image, material=mat_info))
+                                    image=image, material=mat_info, node=ni))
             for c in n.get("children", []):
                 walk(c, m)
         for r in roots:

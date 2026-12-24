@@ -35,14 +35,14 @@ def _serve(req, rep):
             if proj is not None:
                 proj.paint.clear()
         elif kind == "process":
-            _, job, sdict, enabled, locked = msg
+            _, job, sdict, enabled, locked, groups = msg
             if proj is None:
                 rep.send(("error", job, "No file loaded in worker"))
                 continue
             try:
                 for s in proj.sources:
                     s.enabled = enabled.get(s.index, True)
-                out = proj.process(PL.Settings.from_dict(sdict), locked)
+                out = proj.process(PL.Settings.from_dict(sdict), locked, groups=groups)
                 rep.send(("done", job, out))
             except Exception:
                 rep.send(("error", job, traceback.format_exc()))
@@ -85,8 +85,8 @@ class ProcessClient(QObject):
     def send_layer(self, idx, name, y0, x0, patch, hw):
         self._send(("layer", idx, name, y0, x0, patch, hw))
 
-    def process(self, job, settings, enabled, locked):
-        self._send(("process", job, settings, enabled, locked))
+    def process(self, job, settings, enabled, locked, groups=None):
+        self._send(("process", job, settings, enabled, locked, groups or {}))
 
     def alive(self):
         return self.proc.is_alive()

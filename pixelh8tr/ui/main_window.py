@@ -11,12 +11,16 @@ from PySide6.QtWidgets import (QMainWindow, QSplitter, QTabWidget, QFileDialog, 
                                QToolBar, QWidget, QVBoxLayout, QApplication)
 
 from .. import __version__
+from dataclasses import asdict
+
 from .. import pipeline as PL
 from .. import palette as P
+from .. import groups as GR
 from ..project import Project, MODEL_EXTS, IMAGE_EXTS
 from .controls import ControlPanel
 from .viewport import Viewport, preview_mesh, PREVIEW_MESHES, FILTERS
 from .paintbar import PaintBar
+from .grouppanel import GroupPanel
 from .. import paint as PT
 from .widgets import ImageView
 
@@ -35,16 +39,16 @@ class Worker(QObject):
     done = Signal(int, object)
     failed = Signal(int, str)
 
-    @Slot(int, object, object, object)
-    def run(self, job, project, settings, locked):
+    @Slot(int, object, object, object, object)
+    def run(self, job, project, settings, locked, groups):
         try:
-            self.done.emit(job, project.process(settings, locked, compose_over=False))
+            self.done.emit(job, project.process(settings, locked, compose_over=False, groups=groups))
         except Exception:
             self.failed.emit(job, traceback.format_exc())
 
 
 class MainWindow(QMainWindow):
-    request = Signal(int, object, object, object)
+    request = Signal(int, object, object, object, object)
 
     def __init__(self):
         super().__init__()
@@ -53,6 +57,12 @@ class MainWindow(QMainWindow):
         self.setAcceptDrops(True)
         self.qs = QSettings("PixelH8tr", "PixelH8tr")
         self.settings = PL.Settings()  # every file starts clean unless it has its own saved settings
+        # per-group overrides {group path: {key: value}} (see groups.py); the panel edits self.settings for the
+        # whole model, or self.group_edit (effective settings of the selected groups) when groups are selected
+        self.groups = {}
+        self.sel_groups = [GR.ROOT]
+        self.group_edit = None
+        self._edit_ref = None
         self.project = None
         self.output = None
         self.out_path = None
@@ -115,16 +125,29 @@ class MainWindow(QMainWindow):
         ll.setSpacing(0)
         ll.addWidget(self.paintbar)
         ll.addWidget(self.tabs, 1)
+        self.group_panel = GroupPanel()
+        self.group_panel.selectionChanged.connect(self._groups_selected)
+        self.group_panel.resetRequested.connect(self._reset_groups)
+        self.group_panel.highlightToggled.connect(self._toggle_outline)
+        self.group_panel.setVisible(False)
+        self.left_split = QSplitter(Qt.Vertical)
+        self.left_split.addWidget(left)
+        self.left_split.addWidget(self.group_panel)
+        self.left_split.setStretchFactor(0, 1)
+        self.left_split.setCollapsible(0, False)
+        self.left_split.setSizes([700, 190])
+        self.viewport.meshClicked.connect(self._mesh_clicked)
         self.viewport.paintRequest.connect(self._paint_from_3d)
         self.imgview.paintRequest.connect(self._paint_from_2d)
         split = QSplitter()
-        split.addWidget(left)
+        split.addWidget(self.left_split)
         split.addWidget(self.panel)
         split.setStretchFactor(0, 1)
         split.setSizes([1080, 420])
         self.splitter = split
         self.setCentralWidget(split)
 
+        self.panel.changed.connect(self._panel_changed)
         self.panel.changed.connect(self.schedule)
         self.panel.changed.connect(self._note_change)
         self.panel.changed.connect(self._sync_quick)
@@ -330,12 +353,14 @@ class MainWindow(QMainWindow):
         if self._syncing_quick:
             return
         changed = False
+        target = self.panel.s
         for k, v in kw.items():
-            if getattr(self.settings, k) != v:
-                setattr(self.settings, k, v)
+            if getattr(target, k) != v:
+                setattr(target, k, v)
                 changed = True
         if not changed:
             return
+        self._panel_changed()
         if kw.get("nm_enable"):
             self.status.setText("Normal map on - it shows on the 3D preview with Lit Preview; "
                                 "toolbar Show: Normal to view it; tune in panel > Generated Maps.")
@@ -357,9 +382,9 @@ class MainWindow(QMainWindow):
             return
         self._syncing_quick = True
         try:
-            self.a_seamless.setChecked(bool(self.settings.seamless))
-            self.a_normal.setChecked(bool(self.settings.nm_enable))
-            self.a_blur.setChecked(bool(self.settings.blur_enable))
+            self.a_seamless.setChecked(bool(self.panel.s.seamless))
+            self.a_normal.setChecked(bool(self.panel.s.nm_enable))
+            self.a_blur.setChecked(bool(self.panel.s.blur_enable))
         finally:
             self._syncing_quick = False
 
@@ -455,9 +480,13 @@ class MainWindow(QMainWindow):
         if not keep_view:
             self.out_path = proj.default_output_path()
             loaded = False
+            self.groups = {}
+            self.sel_groups = [GR.ROOT]
+            self._set_group_target()
             if os.path.exists(sidecar):
                 try:
                     d = json.load(open(sidecar))
+                    self.groups = GR.clean(d.get("groups", {}))
                     self._apply_settings(PL.Settings.from_dict(d.get("settings", {})))
                     if d.get("output"):
                         self.out_path = d["output"]
@@ -471,6 +500,7 @@ class MainWindow(QMainWindow):
             self.locked_palette = None
             self.panel.w_lock.setChecked(False)
         self.panel.set_sources(proj.sources)
+        self._load_group_tree(proj, keep_view)
         self.tex_combo.blockSignals(True)
         self.tex_combo.clear()
         for s in proj.sources:
@@ -486,6 +516,7 @@ class MainWindow(QMainWindow):
         else:
             self.viewport.meshes = meshes
             self.viewport._mesh_dirty = True
+            self.viewport._pick_tris = None
         for s in proj.sources:
             self.viewport.set_image(s.index, s.rgba)
         self.panel.bake_note.setVisible(not proj.meshes)
@@ -544,7 +575,8 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ undo / redo
     def _snapshot(self):
         en = {str(src.index): src.enabled for src in self.project.sources} if self.project else {}
-        return json.dumps({"settings": json.loads(self.settings.to_json()), "enabled": en}, sort_keys=True)
+        return json.dumps({"settings": json.loads(self.settings.to_json()), "enabled": en,
+                           "groups": GR.clean(self.groups)}, sort_keys=True)
 
     def _note_change(self, immediate=False):
         if self._restoring or self._committed is None:
@@ -576,11 +608,13 @@ class MainWindow(QMainWindow):
         self._restoring = True
         try:
             d = json.loads(snap)
+            self.groups = GR.clean(d.get("groups", {}))
             self._apply_settings(PL.Settings.from_dict(d["settings"]))
             if self.project:
                 for src in self.project.sources:
                     src.enabled = d["enabled"].get(str(src.index), True)
                 self.panel.set_sources(self.project.sources)
+            self.group_panel.set_overrides(self.groups)
             self._committed = self._snapshot()  # normalised form of what was actually applied
         finally:
             self._restoring = False
@@ -852,9 +886,11 @@ class MainWindow(QMainWindow):
         self.busy_timer.start()
         if self.client is not None:
             enabled = {src.index: src.enabled for src in self.project.sources}
-            self.client.process(self._job, json.loads(self.settings.to_json()), enabled, self.locked_palette)
+            self.client.process(self._job, json.loads(self.settings.to_json()), enabled, self.locked_palette,
+                                GR.clean(self.groups))
         else:
-            self.request.emit(self._job, self.project, self.settings.copy(), self.locked_palette)
+            self.request.emit(self._job, self.project, self.settings.copy(), self.locked_palette,
+                              json.loads(json.dumps(GR.clean(self.groups))))
 
     def _tick(self):
         if not self._busy:
@@ -913,7 +949,9 @@ class MainWindow(QMainWindow):
                 nm = self.output.maps.get(s.index, {}).get("normal")
             self.viewport.set_normal_map(s.index, nm)
         pal = self.output.palette if self.output else None
-        if self.settings.quant_mode == "None":
+        if self.output is not None and self.sel_groups != [GR.ROOT]:
+            pal = self.output.group_palettes.get(self.sel_groups[0], pal)
+        if self.panel.s.quant_mode == "None":
             pal = None
         self.panel.set_palette(pal, self.output.colors if self.output else None)
         self._update_image_view()
@@ -1002,7 +1040,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ saving
     def _fresh_output(self):
         """Process synchronously with the exact current settings (used for saving)."""
-        return self.project.process(self.settings.copy(), self.locked_palette)
+        return self.project.process(self.settings.copy(), self.locked_palette, groups=GR.clean(self.groups))
 
     def save(self):
         if not self.project:
@@ -1106,7 +1144,8 @@ class MainWindow(QMainWindow):
     def _save_sidecar(self):
         try:
             with open(self.project.path + SIDECAR, "w") as f:
-                json.dump({"settings": json.loads(self.settings.to_json()), "output": self.out_path}, f, indent=2)
+                json.dump({"settings": json.loads(self.settings.to_json()), "groups": GR.clean(self.groups),
+                           "output": self.out_path}, f, indent=2)
         except OSError as e:
             print("sidecar save failed:", e)
 
@@ -1141,7 +1180,7 @@ class MainWindow(QMainWindow):
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
             from PIL import Image
-            out = self.project.process(s, self.locked_palette)
+            out = self.project.process(s, self.locked_palette, groups=GR.clean(self.groups))
             written = []
             for idx, path in targets.items():
                 img = out.images[idx]
@@ -1173,7 +1212,7 @@ class MainWindow(QMainWindow):
                 path += ".json"
         with open(path, "w") as f:
             json.dump({"pixelh8tr": __version__, "source": self.project.path if self.project else None,
-                       "settings": json.loads(self.settings.to_json())}, f, indent=2)
+                       "settings": json.loads(self.settings.to_json()), "groups": GR.clean(self.groups)}, f, indent=2)
         self.status.setText(f"Settings saved: {path}")
         return path
 
@@ -1214,27 +1253,116 @@ class MainWindow(QMainWindow):
     def palette_to_lut(self):
         p = self.export_palette()
         if p:
-            self.settings.quant_mode = "Lookup Table"
-            self.settings.lut_source = "File"
-            self.settings.lut_path = p
+            self.panel.s.quant_mode = "Lookup Table"
+            self.panel.s.lut_source = "File"
+            self.panel.s.lut_path = p
+            self._panel_changed()
             self.panel.refresh()
             self.schedule(immediate=True)
             self._note_change(immediate=True)
 
     def _look_applied(self, name):
         # baked lighting is already in the texture: preview unlit so it isn't lit twice
-        self.a_lit.setChecked(not self.settings.bake)
-        self.viewport.set_lit(not self.settings.bake)
+        self.a_lit.setChecked(not self.panel.s.bake)
+        self.viewport.set_lit(not self.panel.s.bake)
         self.status.setText(f"Applied look: {name}")
 
     def _lock_palette(self, on):
         self.locked_palette = self.output.palette if (on and self.output is not None) else None
         self.schedule()
 
+    # ------------------------------------------------------------------ groups
+    def _load_group_tree(self, proj, keep_view):
+        tree = proj.group_tree()[0] if proj.kind == "model" and proj.meshes else None
+        self.group_panel.set_tree(tree)
+        has = self.group_panel.has_groups()
+        self.group_panel.setVisible(has)
+        if not has:
+            self.groups = {}
+        keep = [p for p in self.sel_groups if tree and p in tree] if keep_view else []
+        self.group_panel.select(keep or [GR.ROOT])  # -> _groups_selected
+        self.group_panel.set_overrides(self.groups)
+
+    def _set_group_target(self):
+        """Point the settings panel at the whole model or at the selected groups' effective settings."""
+        if self.sel_groups == [GR.ROOT] or not self.project:
+            self.group_edit = None
+            self._edit_ref = None
+            self.panel.s = self.settings
+        else:
+            self.group_edit = GR.resolve(self.settings, GR.clean(self.groups), self.sel_groups[0])
+            self._edit_ref = asdict(self.group_edit)
+            self.panel.s = self.group_edit
+
+    def _panel_changed(self):
+        """Fold edits made to the selected groups back into the per-group overrides (global keys - pixel
+        grid, output, maps - always go to the whole model)."""
+        if self.group_edit is None or self.panel.s is not self.group_edit:
+            return
+        cur = asdict(self.group_edit)
+        diff = {k: v for k, v in cur.items() if v != self._edit_ref.get(k)}
+        if not diff:
+            return
+        for k, v in diff.items():
+            if k in GR.GLOBAL_KEYS:
+                setattr(self.settings, k, v)
+            else:
+                for path in self.sel_groups:
+                    self.groups.setdefault(path, {})[k] = v
+        self._edit_ref = cur
+        self.group_panel.set_overrides(self.groups)
+
+    def _groups_selected(self, paths):
+        self._panel_changed()  # don't lose an edit made just before switching
+        self.sel_groups = list(paths) or [GR.ROOT]
+        self._set_group_target()
+        self.panel.refresh()
+        self._sync_quick()
+        self._update_highlight()
+        self._push_output()
+        if self.sel_groups != [GR.ROOT]:
+            self.status.setText("Editing the selected group(s): changes apply only to them (bold = own settings). "
+                                "Pixel size and output size are shared by the whole model.")
+
+    def _mesh_clicked(self, mesh_idx, additive):
+        if not self.project or not self.group_panel.has_groups() or mesh_idx < 0:
+            return
+        path = self.project.group_tree()[1][mesh_idx]
+        self.group_panel.select([path], additive=additive)
+
+    def _reset_groups(self, paths):
+        changed = False
+        for p in paths:
+            if self.groups.pop(p, None):
+                changed = True
+        if not changed:
+            return
+        self.group_panel.set_overrides(self.groups)
+        self._set_group_target()
+        self.panel.refresh()
+        self.schedule(immediate=True)
+        self._note_change(immediate=True)
+
+    def _update_highlight(self):
+        if not self.project or self.sel_groups == [GR.ROOT] or not self.group_panel.has_groups():
+            self.viewport.set_highlight([])
+            return
+        tree, _ = self.project.group_tree()
+        meshes = set()
+        for p in self.sel_groups:
+            for q in GR.subtree(tree, p):
+                meshes.update(tree[q].meshes)
+        self.viewport.set_highlight(meshes)
+
+    def _toggle_outline(self, on):
+        self.viewport.show_highlight = on
+        self.viewport.update()
+
     # ------------------------------------------------------------------ presets
     def _apply_settings(self, s, _sync=True):
         for k, v in vars(s).items():
             setattr(self.settings, k, v)
+        self._set_group_target()
         self.panel.refresh()
         if _sync:
             self._sync_quick()
@@ -1247,6 +1375,8 @@ class MainWindow(QMainWindow):
     def load_preset(self, p):
         try:
             d = json.load(open(p))
+            if "groups" in d:  # exported settings / sidecars carry per-group settings
+                self.groups = GR.clean(d["groups"])
             self._apply_settings(PL.Settings.from_dict(d.get("settings", d)))
             self.schedule(immediate=True)
             self._note_change(immediate=True)
@@ -1262,6 +1392,7 @@ class MainWindow(QMainWindow):
             open(p, "w").write(self.settings.to_json())
 
     def reset_settings(self):
+        self.groups = {}
         self._apply_settings(PL.Settings())
         self.schedule(immediate=True)
         self._note_change(immediate=True)
